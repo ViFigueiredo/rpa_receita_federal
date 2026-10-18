@@ -120,8 +120,8 @@ func runDiscover() {
 func runDownload(ref string) {
 	cfg := config.Load()
 	fmt.Printf("→ download ref=%s em %s (paralelismo=%d, tentativas=%d)\n", ref, cfg.DataDir, cfg.Parallelism, cfg.RetryMax)
-	client := &http.Client{Timeout: 60 * time.Second}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	client := &http.Client{Timeout: 10 * time.Minute}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Minute)
 	defer cancel()
 	fmt.Printf("  listando arquivos em %s%s/ ...\n", cfg.BaseURL, ref)
 	m, err := download.DownloadAll(ctx, client, cfg.BaseURL, ref, cfg.DataDir, cfg.Parallelism, cfg.RetryMax)
@@ -248,7 +248,7 @@ func runPipeline() {
 	st, _ = state.Load(cfg.DataDir) // reload após discover
 	t0 := time.Now()
 	fmt.Printf("→ [1/5] download %s (paralelismo %d) ...\n", latest, cfg.Parallelism)
-	dlClient := &http.Client{Timeout: 60 * time.Second}
+	dlClient := &http.Client{Timeout: 10 * time.Minute}
 	m, err := download.DownloadAll(ctx, dlClient, cfg.BaseURL, latest, cfg.DataDir, cfg.Parallelism, cfg.RetryMax)
 
 	if err != nil {
