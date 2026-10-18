@@ -7,23 +7,32 @@ import (
 	"net/http"
 	"regexp"
 	"sort"
+	"strings"
 )
 
 var reRef = regexp.MustCompile(`20\d{2}-(0[1-9]|1[0-2])`)
 
 // ListRefs busca HTML em baseURL e extrai refs YYYY-MM únicas ordenadas
 func ListRefs(ctx context.Context, client *http.Client, baseURL string) ([]string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL, nil)
+	method := http.MethodGet
+	if strings.Contains(baseURL, "public.php/webdav") {
+		method = "PROPFIND"
+	}
+	req, err := http.NewRequestWithContext(ctx, method, baseURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("discover new request: %w", err)
 	}
+	if method == "PROPFIND" {
+		req.Header.Set("Depth", "1")
+		req.SetBasicAuth("YggdBLfdninEJX9", "")
+	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("discover GET %s: %w", baseURL, err)
+		return nil, fmt.Errorf("discover %s %s: %w", method, baseURL, err)
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("discover GET %s: status %d", baseURL, resp.StatusCode)
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != 207 {
+		return nil, fmt.Errorf("discover %s %s: status %d", method, baseURL, resp.StatusCode)
 	}
 	b, err := io.ReadAll(resp.Body)
 	if err != nil {

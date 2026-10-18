@@ -17,9 +17,9 @@ type Config struct {
 
 func Load() Config {
 	return Config{
-		DataDir:      envOr("DATA_DIR", "/data/cnpj"),
-		BaseURL:      envOr("CNPJ_BASE_URL", "https://dadosabertos.rfb.gov.br/CNPJ/"),
-		FallbackURL:  envOr("CNPJ_FALLBACK_URL", "https://arquivos.receitafederal.gov.br/index.php/s/YggdBLfdninEJX9"),
+		DataDir:      envOr("DATA_DIR", "./data/cnpj"),
+		BaseURL:      envOr("CNPJ_BASE_URL", "https://arquivos.receitafederal.gov.br/public.php/webdav/"),
+		FallbackURL:  envOr("CNPJ_FALLBACK_URL", "https://dadosabertos.rfb.gov.br/CNPJ/"),
 		Parallelism:  envInt("PARALLELISM", 4),
 		RetryMax:     envInt("RETRY_MAX", 5),
 		ForcePromote: envOr("FORCE_PROMOTE", "0") == "1",

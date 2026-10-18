@@ -14,6 +14,7 @@ RUN curl -L https://github.com/duckdb/duckdb/releases/download/v1.2.2/duckdb_cli
   && rm /tmp/duckdb.zip
 COPY --from=build /cnpj-pipeline /usr/local/bin/cnpj-pipeline
 ENV DATA_DIR=/data/cnpj
+# ponytail: local usa ./data/cnpj via env; prod usa /data/cnpj via -e DATA_DIR ou volume
 VOLUME ["/data/cnpj"]
 ENTRYPOINT ["cnpj-pipeline"]
 CMD ["run"]

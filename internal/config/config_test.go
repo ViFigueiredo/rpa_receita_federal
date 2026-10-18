@@ -10,8 +10,8 @@ func TestLoadDefaults(t *testing.T) {
 	t.Setenv("FORCE_PROMOTE", "")
 
 	c := Load()
-	if c.DataDir != "/data/cnpj" {
-		t.Fatalf("DataDir=%q", c.DataDir)
+	if c.DataDir != "./data/cnpj" {
+		t.Fatalf("DataDir=%q want ./data/cnpj", c.DataDir)
 	}
 	if c.Parallelism != 4 {
 		t.Fatalf("Parallelism=%d", c.Parallelism)
