@@ -45,6 +45,8 @@ func main() {
 	case "promote":
 		ref := argRef(2)
 		runPromote(ref)
+	case "status":
+		runStatus()
 	case "run":
 		runPipeline()
 	default:
@@ -77,6 +79,7 @@ Uso:
   cnpj-pipeline validate <ref>        valida silver pré-promoção
   cnpj-pipeline diff <prev> <curr>    gera _eventos_mudanca.parquet
   cnpj-pipeline promote <ref>         promove current symlink
+  cnpj-pipeline status                mostra DATA_DIR, state, current, raw/silver, lock
   cnpj-pipeline run                   pipeline completo (discover→promote)
   cnpj-pipeline --help                esta ajuda
 
@@ -243,9 +246,11 @@ func runPipeline() {
 	}
 	fmt.Printf("✓ novo mês detectado: %s\n", latest)
 	st, _ = state.Load(cfg.DataDir) // reload após discover
+	t0 := time.Now()
 	fmt.Printf("→ [1/5] download %s (paralelismo %d) ...\n", latest, cfg.Parallelism)
 	dlClient := &http.Client{Timeout: 60 * time.Second}
 	m, err := download.DownloadAll(ctx, dlClient, cfg.BaseURL, latest, cfg.DataDir, cfg.Parallelism, cfg.RetryMax)
+
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "✗ download falhou: %v\n", err)
 		fmt.Fprintf(os.Stderr, "  .part preservado — reexecute 'go run ./cmd/cnpj-pipeline run' para retomar\n")
@@ -255,7 +260,7 @@ func runPipeline() {
 	if m.PaginaAtualizadoEm != "" {
 		fmt.Printf(" (página %s)", m.PaginaAtualizadoEm)
 	}
-	fmt.Printf("\n  destino: %s/raw/ref=%s/\n", cfg.DataDir, m.Ref)
+	fmt.Printf(" em %s\n  destino: %s/raw/ref=%s/\n", time.Since(t0).Round(time.Second), cfg.DataDir, m.Ref)
 	fmt.Printf("→ [2/5] convert CSV→Parquet via DuckDB ...\n")
 	if err := convert.Convert(ctx, cfg.DataDir, latest); err != nil {
 		fmt.Fprintf(os.Stderr, "✗ convert falhou: %v\n", err)
@@ -302,6 +307,93 @@ func runPipeline() {
 	}
 	_ = state.Save(cfg.DataDir, state.State{UltimoRefProcessado: latest, UltimoCheck: time.Now().UTC().Format(time.RFC3339)})
 	fmt.Printf("✓ pipeline ok ref=%s — current → silver/ref=%s\n", latest, latest)
+}
+
+func runStatus() {
+	cfg := config.Load()
+	fmt.Printf("DATA_DIR: %s\n", cfg.DataDir)
+	st, err := state.Load(cfg.DataDir)
+	if err != nil {
+		fmt.Printf("state.json: erro %v\n", err)
+	} else if st.UltimoRefProcessado == "" {
+		fmt.Printf("state.json: nenhum ref processado (ultimo_check=%s)\n", st.UltimoCheck)
+	} else {
+		fmt.Printf("state.json: ultimo_ref=%s ultimo_check=%s\n", st.UltimoRefProcessado, st.UltimoCheck)
+	}
+	// current symlink
+	link := state.CurrentSymlink(cfg.DataDir)
+	if target, err := os.Readlink(link); err != nil {
+		fmt.Printf("current: (sem symlink)\n")
+	} else {
+		fmt.Printf("current: %s -> %s\n", link, target)
+	}
+	// raw count
+	rawGlob := filepath.Join(cfg.DataDir, "raw", "ref=*")
+	raws, _ := filepath.Glob(rawGlob)
+	fmt.Printf("raw refs: %d", len(raws))
+	for _, r := range raws {
+		zips, _ := filepath.Glob(filepath.Join(r, "*.zip"))
+		parts, _ := filepath.Glob(filepath.Join(r, "*.part"))
+		sz := dirSize(r)
+		fmt.Printf("  %s: %d .zip + %d .part (%s)\n", filepath.Base(r), len(zips), len(parts), formatBytes(sz))
+	}
+	if len(raws) == 0 {
+		fmt.Printf("\n")
+	}
+	// silver count
+	silverGlob := filepath.Join(cfg.DataDir, "silver", "ref=*")
+	silvers, _ := filepath.Glob(silverGlob)
+	fmt.Printf("silver refs: %d", len(silvers))
+	for _, s := range silvers {
+		parquets, _ := filepath.Glob(filepath.Join(s, "*.parquet"))
+		events := ""
+		if _, err := os.Stat(filepath.Join(s, "_eventos_mudanca.parquet")); err == nil {
+			events = " + _eventos_mudanca.parquet"
+		}
+		sz := dirSize(s)
+		fmt.Printf("  %s: %d .parquet%s (%s)\n", filepath.Base(s), len(parquets), events, formatBytes(sz))
+	}
+	if len(silvers) == 0 {
+		fmt.Printf("\n")
+	}
+	// lock
+	lockPath := filepath.Join(cfg.DataDir, "pipeline.lock")
+	if fi, err := os.Stat(lockPath); err == nil {
+		age := time.Since(fi.ModTime()).Round(time.Second)
+		stale := ""
+		if isStaleLock(lockPath) {
+			stale = " (stale >4h — remova se órfão)"
+		}
+		fmt.Printf("lock: %s age %s%s\n", lockPath, age, stale)
+	} else {
+		fmt.Printf("lock: (nenhum)\n")
+	}
+	// base urls
+	fmt.Printf("base: %s (fallback %s)\n", cfg.BaseURL, cfg.FallbackURL)
+}
+
+func dirSize(dir string) int64 {
+	var total int64
+	filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+func formatBytes(n int64) string {
+	if n < 1024 {
+		return fmt.Sprintf("%d B", n)
+	}
+	if n < 1024*1024 {
+		return fmt.Sprintf("%.1f KB", float64(n)/1024)
+	}
+	if n < 1024*1024*1024 {
+		return fmt.Sprintf("%.1f MB", float64(n)/(1024*1024))
+	}
+	return fmt.Sprintf("%.2f GB", float64(n)/(1024*1024*1024))
 }
 
 func checkDisk(dataDir string) error {

@@ -287,13 +287,19 @@ func DownloadAll(ctx context.Context, client *http.Client, baseURL, ref, dataDir
 	var wg sync.WaitGroup
 	errCh := make(chan error, len(files))
 
-	for _, name := range files {
-		name := name
+	total := len(files)
+	for idx, name := range files {
+		idx, name := idx, name
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
+			if mm, ok := metaMap[name]; ok && mm.Size > 0 {
+				fmt.Printf("  ↓ [%d/%d] %s (%.1f MB) → %s\n", idx+1, total, name, float64(mm.Size)/(1024*1024), filepath.Join(dir, name))
+			} else {
+				fmt.Printf("  ↓ [%d/%d] %s → %s\n", idx+1, total, name, filepath.Join(dir, name))
+			}
 
 			dest := filepath.Join(dir, name)
 			// idempotente: se já existe e válido, skip
@@ -317,6 +323,7 @@ func DownloadAll(ctx context.Context, client *http.Client, baseURL, ref, dataDir
 					break
 				}
 				if attempt+1 < retryMax {
+					fmt.Printf("  ↻ %s retry %d/%d: %v\n", name, attempt+1, retryMax, lastErr)
 					backoff := time.Duration(1<<attempt) * time.Second
 					if backoff > 8*time.Second {
 						backoff = 8 * time.Second
@@ -328,6 +335,8 @@ func DownloadAll(ctx context.Context, client *http.Client, baseURL, ref, dataDir
 						errCh <- ctx.Err()
 						return
 					}
+				} else {
+					fmt.Printf("  ✗ %s falhou após %d tentativas: %v\n", name, retryMax, lastErr)
 				}
 			}
 			if lastErr != nil {
