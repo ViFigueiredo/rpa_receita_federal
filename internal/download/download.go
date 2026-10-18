@@ -300,9 +300,9 @@ func DownloadAll(ctx context.Context, client *http.Client, baseURL, ref, dataDir
 			if fi, err := os.Stat(dest); err == nil && fi.Size() > 0 && isValidZIP(dest) {
 				h, _ := fileSHA256(dest)
 				mu.Lock()
-				// preserva BaixadoEm existente se manifest já tinha
 				entries = append(entries, FileEntry{Name: name, Size: fi.Size(), SHA256: h, BaixadoEm: time.Now().UTC().Format(time.RFC3339)})
 				mu.Unlock()
+				fmt.Printf("  ↻ %s já existe (%d bytes) — pulando\n", name, fi.Size())
 				return
 			}
 			url := base + name
@@ -339,6 +339,7 @@ func DownloadAll(ctx context.Context, client *http.Client, baseURL, ref, dataDir
 			mu.Lock()
 			entries = append(entries, FileEntry{Name: name, Size: fi.Size(), SHA256: h, BaixadoEm: time.Now().UTC().Format(time.RFC3339)})
 			mu.Unlock()
+			fmt.Printf("  ✓ %s — %d bytes\n", name, fi.Size())
 		}()
 	}
 	wg.Wait()
@@ -382,6 +383,9 @@ func downloadOne(ctx context.Context, client *http.Client, url, dest string) err
 	}
 	if offset > 0 {
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+		fmt.Printf("  ↻ %s resume %d bytes\n", filepath.Base(dest), offset)
+	} else {
+		fmt.Printf("  ↓ %s ...\n", filepath.Base(dest))
 	}
 	resp, err := client.Do(req)
 	if err != nil {

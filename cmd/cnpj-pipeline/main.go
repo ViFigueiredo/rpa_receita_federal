@@ -86,32 +86,59 @@ Env: DATA_DIR, CNPJ_BASE_URL, CNPJ_FALLBACK_URL, PARALLELISM, RETRY_MAX, FORCE_P
 
 func runDiscover() {
 	cfg := config.Load()
+	fmt.Printf("→ discover em %s ...\n", cfg.BaseURL)
 	client := &http.Client{Timeout: 15 * time.Second}
 	urls := []string{cfg.BaseURL, cfg.FallbackURL, "https://dados.gov.br/dataset/cadastro-nacional-da-pessoa-juridica-cnpj"}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	refs, used, err := discover.DiscoverWithFallback(ctx, client, urls)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "discover: %v\n", err)
+		fmt.Fprintf(os.Stderr, "✗ discover falhou: %v\n", err)
 		os.Exit(1)
 	}
 	latest := discover.LatestRef(refs)
 	st, _ := state.Load(cfg.DataDir)
 	isNew := discover.CheckNew(st.UltimoRefProcessado, latest)
-	fmt.Printf("fonte: %s\nrefs: %v\nlatest: %s\nultimo_ref_processado: %s\nnovo: %v\n", used, refs, latest, st.UltimoRefProcessado, isNew)
+	fmt.Printf("  fonte: %s\n", used)
+	fmt.Printf("  refs encontrados: %d — %v\n", len(refs), refs)
+	fmt.Printf("  mais recente: %s\n", latest)
+	if st.UltimoRefProcessado == "" {
+		fmt.Printf("  estado: nenhum ref processado ainda\n")
+	} else {
+		fmt.Printf("  último processado: %s\n", st.UltimoRefProcessado)
+	}
+	if isNew {
+		fmt.Printf("✓ novo mês disponível: %s (rode: go run ./cmd/cnpj-pipeline download %s)\n", latest, latest)
+	} else {
+		fmt.Printf("— sem mês novo (já em %s)\n", latest)
+	}
 }
 
 func runDownload(ref string) {
 	cfg := config.Load()
+	fmt.Printf("→ download ref=%s em %s (paralelismo=%d, tentativas=%d)\n", ref, cfg.DataDir, cfg.Parallelism, cfg.RetryMax)
 	client := &http.Client{Timeout: 60 * time.Second}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 	defer cancel()
+	fmt.Printf("  listando arquivos em %s%s/ ...\n", cfg.BaseURL, ref)
 	m, err := download.DownloadAll(ctx, client, cfg.BaseURL, ref, cfg.DataDir, cfg.Parallelism, cfg.RetryMax)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "download: %v\n", err)
+		fmt.Fprintf(os.Stderr, "✗ download falhou: %v\n", err)
+		fmt.Fprintf(os.Stderr, "  dica: se interrompido, reexecute — .part resume automático, lock em %s/pipeline.lock\n", cfg.DataDir)
 		os.Exit(1)
 	}
-	fmt.Printf("download ok ref=%s files=%d\n", m.Ref, len(m.Files))
+	fmt.Printf("✓ download ok ref=%s — %d arquivos\n", m.Ref, len(m.Files))
+	if m.PaginaAtualizadoEm != "" {
+		fmt.Printf("  página atualizada em: %s\n", m.PaginaAtualizadoEm)
+	}
+	fmt.Printf("  destino: %s/raw/ref=%s/\n", cfg.DataDir, m.Ref)
+	for _, f := range m.Files {
+		tag := ""
+		if f.AtualizadoEm != "" {
+			tag = fmt.Sprintf(" (atualizado %s, baixado %s)", f.AtualizadoEm, f.BaixadoEm)
+		}
+		fmt.Printf("    • %s — %d bytes%s\n", f.Name, f.Size, tag)
+	}
 }
 
 func runConvert(ref string) {
@@ -210,41 +237,71 @@ func runPipeline() {
 	latest := discover.LatestRef(refs)
 	st, _ := state.Load(cfg.DataDir)
 	if !discover.CheckNew(st.UltimoRefProcessado, latest) {
-		fmt.Printf("sem mês novo (latest=%s ultimo=%s)\n", latest, st.UltimoRefProcessado)
+		fmt.Printf("— sem mês novo (latest=%s já processado em %s)\n", latest, st.UltimoRefProcessado)
 		_ = state.Save(cfg.DataDir, state.State{UltimoRefProcessado: st.UltimoRefProcessado, UltimoCheck: time.Now().UTC().Format(time.RFC3339)})
 		return
 	}
-	fmt.Printf("novo mês detectado: %s\n", latest)
-	// download
+	fmt.Printf("✓ novo mês detectado: %s\n", latest)
+	st, _ = state.Load(cfg.DataDir) // reload após discover
+	fmt.Printf("→ [1/5] download %s (paralelismo %d) ...\n", latest, cfg.Parallelism)
 	dlClient := &http.Client{Timeout: 60 * time.Second}
-	if _, err := download.DownloadAll(ctx, dlClient, cfg.BaseURL, latest, cfg.DataDir, cfg.Parallelism, cfg.RetryMax); err != nil {
-		fmt.Fprintf(os.Stderr, "download: %v\n", err)
+	m, err := download.DownloadAll(ctx, dlClient, cfg.BaseURL, latest, cfg.DataDir, cfg.Parallelism, cfg.RetryMax)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "✗ download falhou: %v\n", err)
+		fmt.Fprintf(os.Stderr, "  .part preservado — reexecute 'go run ./cmd/cnpj-pipeline run' para retomar\n")
 		os.Exit(1)
 	}
+	fmt.Printf("  ✓ download %s — %d arquivos", m.Ref, len(m.Files))
+	if m.PaginaAtualizadoEm != "" {
+		fmt.Printf(" (página %s)", m.PaginaAtualizadoEm)
+	}
+	fmt.Printf("\n  destino: %s/raw/ref=%s/\n", cfg.DataDir, m.Ref)
+	fmt.Printf("→ [2/5] convert CSV→Parquet via DuckDB ...\n")
 	if err := convert.Convert(ctx, cfg.DataDir, latest); err != nil {
-		fmt.Fprintf(os.Stderr, "convert: %v\n", err)
+		fmt.Fprintf(os.Stderr, "✗ convert falhou: %v\n", err)
 		os.Exit(1)
 	}
+	fmt.Printf("  ✓ convert ok\n")
+	fmt.Printf("→ [3/5] validate (thresholds ±3/5%%) ...\n")
 	rep, err := validate.Validate(cfg.DataDir, latest, st.UltimoRefProcessado)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "validate: %v\n", err)
+		fmt.Fprintf(os.Stderr, "✗ validate falhou: %v\n", err)
 		os.Exit(1)
 	}
+	for _, c := range rep.Checks {
+		mark := "✓"
+		if !c.OK {
+			mark = "✗"
+		}
+		if c.Detail != "" {
+			fmt.Printf("  %s %s: %s\n", mark, c.Name, c.Detail)
+		} else {
+			fmt.Printf("  %s %s\n", mark, c.Name)
+		}
+	}
 	if st.UltimoRefProcessado != "" {
+		fmt.Printf("→ [4/5] diff eventos %s → %s ...\n", st.UltimoRefProcessado, latest)
 		prevDir := filepath.Join(cfg.DataDir, "silver", "ref="+st.UltimoRefProcessado)
 		currDir := filepath.Join(cfg.DataDir, "silver", "ref="+latest)
-		_ = diff.Diff(prevDir, currDir)
+		if err := diff.Diff(prevDir, currDir); err != nil {
+			fmt.Printf("  ! diff falhou: %v (seguindo)\n", err)
+		} else {
+			fmt.Printf("  ✓ diff _eventos_mudanca.parquet\n")
+		}
+	} else {
+		fmt.Printf("→ [4/5] diff pulado (sem ref anterior)\n")
 	}
 	if !validate.CanPromote(rep, cfg.ForcePromote) {
-		fmt.Fprintf(os.Stderr, "validação falhou, sem promoção (FORCE_PROMOTE=0)\n")
+		fmt.Fprintf(os.Stderr, "✗ validação falhou, sem promoção (FORCE_PROMOTE=0 para forçar)\n")
 		os.Exit(2)
 	}
+	fmt.Printf("→ [5/5] promote current → ref=%s ...\n", latest)
 	if err := state.Promote(cfg.DataDir, latest); err != nil {
-		fmt.Fprintf(os.Stderr, "promote: %v\n", err)
+		fmt.Fprintf(os.Stderr, "✗ promote falhou: %v\n", err)
 		os.Exit(1)
 	}
 	_ = state.Save(cfg.DataDir, state.State{UltimoRefProcessado: latest, UltimoCheck: time.Now().UTC().Format(time.RFC3339)})
-	fmt.Printf("pipeline ok ref=%s\n", latest)
+	fmt.Printf("✓ pipeline ok ref=%s — current → silver/ref=%s\n", latest, latest)
 }
 
 func checkDisk(dataDir string) error {
