@@ -1,11 +1,15 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
 	"time"
 
 	"github.com/vifigueiredo/rpa_receita_federal/internal/config"
@@ -19,8 +23,8 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		usage()
-		os.Exit(1)
+		runMenu()
+		return
 	}
 	switch os.Args[1] {
 	case "--help", "-h", "help":
@@ -47,6 +51,8 @@ func main() {
 		runPromote(ref)
 	case "status":
 		runStatus()
+	case "menu":
+		runMenu()
 	case "run":
 		runPipeline()
 	default:
@@ -73,6 +79,8 @@ func usage() {
 	fmt.Fprintf(os.Stderr, `cnpj-pipeline — Super Base CNPJ (Fase 1)
 
 Uso:
+  cnpj-pipeline                       menu interativo (status + ações com ★ recomendado)
+  cnpj-pipeline menu                  menu interativo
   cnpj-pipeline discover              descobre mês mais recente
   cnpj-pipeline download <ref>        baixa ZIPs do ref
   cnpj-pipeline convert <ref>         CSV → Parquet via DuckDB CLI
@@ -214,19 +222,29 @@ func runPipeline() {
 		os.Exit(1)
 	}
 	lockPath := filepath.Join(cfg.DataDir, "pipeline.lock")
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-	if err != nil {
-		if isStaleLock(lockPath) {
+	if fi, err := os.Stat(lockPath); err == nil {
+		if isStaleLock(lockPath) || isLockOrphan(lockPath) {
+			fmt.Printf("! lock órfão %s (age %s) — removendo automaticamente\n", lockPath, time.Since(fi.ModTime()).Round(time.Second))
 			_ = os.Remove(lockPath)
-			f, err = os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-		}
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "pipeline já em execução (lock %s): %v\n", lockPath, err)
-			os.Exit(1)
 		}
 	}
-	defer func() { f.Close(); os.Remove(lockPath) }()
-
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "pipeline já em execução (lock %s): %v\n", lockPath, err)
+		os.Exit(1)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		fmt.Fprintf(os.Stderr, "pipeline já em execução (lock %s): %v\n", lockPath, err)
+		os.Exit(1)
+	}
+	_, _ = f.WriteString(strconv.Itoa(os.Getpid()))
+	_ = f.Sync()
+	defer func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		f.Close()
+		_ = os.Remove(lockPath)
+	}()
 	client := &http.Client{Timeout: 15 * time.Second}
 	urls := []string{cfg.BaseURL, cfg.FallbackURL, "https://dados.gov.br/dataset/cadastro-nacional-da-pessoa-juridica-cnpj"}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Hour)
@@ -396,6 +414,208 @@ func formatBytes(n int64) string {
 	return fmt.Sprintf("%.2f GB", float64(n)/(1024*1024*1024))
 }
 
+func runMenu() {
+	reader := bufio.NewReader(os.Stdin)
+	for {
+		cfg := config.Load()
+		fmt.Println()
+		fmt.Println("╔══════════════════════════════════════════════════════╗")
+		fmt.Println("║  Super Base CNPJ — Pipeline Menu                    ║")
+		fmt.Println("╚══════════════════════════════════════════════════════╝")
+		// status snapshot
+		fmt.Printf("\n[STATUS] DATA_DIR=%s\n", cfg.DataDir)
+		st, _ := state.Load(cfg.DataDir)
+		if st.UltimoRefProcessado == "" {
+			fmt.Println("  state: nenhum ref processado")
+		} else {
+			fmt.Printf("  state: ultimo_ref=%s check=%s\n", st.UltimoRefProcessado, st.UltimoCheck)
+		}
+		link := state.CurrentSymlink(cfg.DataDir)
+		if target, err := os.Readlink(link); err == nil {
+			fmt.Printf("  current: %s -> %s\n", link, target)
+		} else {
+			fmt.Println("  current: (sem symlink)")
+		}
+		raws, _ := filepath.Glob(filepath.Join(cfg.DataDir, "raw", "ref=*"))
+		silvers, _ := filepath.Glob(filepath.Join(cfg.DataDir, "silver", "ref=*"))
+		var latestRaw string
+		var rawZips, rawParts int
+		var rawSize int64
+		for _, r := range raws {
+			base := filepath.Base(r)
+			if base > latestRaw {
+				latestRaw = base
+			}
+			z, _ := filepath.Glob(filepath.Join(r, "*.zip"))
+			p2, _ := filepath.Glob(filepath.Join(r, "*.part"))
+			rawZips += len(z)
+			rawParts += len(p2)
+			rawSize += dirSize(r)
+		}
+		if len(raws) == 0 {
+			fmt.Println("  raw: (vazio)")
+		} else {
+			fmt.Printf("  raw: %d ref(s) — %d .zip + %d .part (%s) — latest %s\n", len(raws), rawZips, rawParts, formatBytes(rawSize), latestRaw)
+			if m, err := os.ReadFile(filepath.Join(cfg.DataDir, "raw", latestRaw, "_manifest.json")); err == nil {
+				// extrai pagina_atualizado_em
+				s := string(m)
+				if idx := strings.Index(s, "pagina_atualizado_em"); idx >= 0 {
+					end := strings.Index(s[idx:], "\n")
+					if end > 0 {
+						fmt.Printf("  manifest: %s\n", strings.TrimSpace(s[idx:idx+end]))
+					}
+				}
+			}
+		}
+		if len(silvers) == 0 {
+			fmt.Println("  silver: (vazio)")
+		} else {
+			fmt.Printf("  silver: %d ref(s)", len(silvers))
+			for _, s := range silvers {
+				sz := dirSize(s)
+				fmt.Printf(" %s (%s)", filepath.Base(s), formatBytes(sz))
+			}
+			fmt.Println()
+		}
+		lockPath := filepath.Join(cfg.DataDir, "pipeline.lock")
+		if fi, err := os.Stat(lockPath); err == nil {
+			age := time.Since(fi.ModTime()).Round(time.Second)
+			fmt.Printf("  lock: %s age %s", lockPath, age)
+			if isStaleLock(lockPath) || isLockOrphan(lockPath) {
+				fmt.Print(" [órfão — será removido ao rodar run]")
+			}
+			fmt.Println()
+		} else {
+			fmt.Println("  lock: (nenhum)")
+		}
+		fmt.Printf("  base: %s\n", cfg.BaseURL)
+		// recomendacao
+		rec := recommend(raws, silvers, st)
+		if rec != "" {
+			fmt.Printf("\n★ Recomendado: %s\n", rec)
+		}
+		fmt.Println("\n[AÇÕES]")
+		fmt.Println("  1) status          — mostra DATA_DIR, state, current, raw/silver, lock")
+		fmt.Println("  2) discover        — descobre mês mais recente (WebDAV PROPFIND)")
+		fmt.Println("  3) download <ref>  — baixa ZIPs do ref (idempotente, resume .part)")
+		fmt.Println("  4) convert <ref>   — CSV→Parquet via DuckDB (latin-1, zstd, PARTITION_BY uf)")
+		fmt.Println("  5) validate <ref>  — valida silver thresholds ±3/5%")
+		fmt.Println("  6) diff <prev> <curr> — gera _eventos_mudanca.parquet")
+		fmt.Println("  7) promote <ref>   — promove current symlink relativo")
+		fmt.Println("  8) run             — pipeline completo [1/5]→[5/5] (discover→promote)")
+		fmt.Println("  0) sair")
+		fmt.Print("\nEscolha [0-8]: ")
+		line, _ := reader.ReadString('\n')
+		choice := strings.TrimSpace(line)
+		switch choice {
+		case "1":
+			runStatus()
+		case "2":
+			runDiscover()
+		case "3":
+			fmt.Print("Ref (AAAA-MM) [latest]: ")
+			l, _ := reader.ReadString('\n')
+			ref := strings.TrimSpace(l)
+			if ref == "" {
+				refs := localLatestRef(cfg.DataDir)
+				if refs != "" {
+					ref = strings.TrimPrefix(refs, "ref=")
+				} else {
+					ref = "2026-10"
+				}
+			}
+			runDownload(ref)
+		case "4":
+			fmt.Print("Ref (AAAA-MM): ")
+			l, _ := reader.ReadString('\n')
+			ref := strings.TrimSpace(l)
+			if ref == "" {
+				ref = strings.TrimPrefix(localLatestRef(cfg.DataDir), "ref=")
+			}
+			runConvert(ref)
+		case "5":
+			fmt.Print("Ref (AAAA-MM): ")
+			l, _ := reader.ReadString('\n')
+			ref := strings.TrimSpace(l)
+			if ref == "" {
+				ref = strings.TrimPrefix(localLatestRef(cfg.DataDir), "ref=")
+			}
+			runValidate(ref)
+		case "6":
+			fmt.Print("Prev (AAAA-MM): ")
+			l1, _ := reader.ReadString('\n')
+			fmt.Print("Curr (AAAA-MM): ")
+			l2, _ := reader.ReadString('\n')
+			runDiff(strings.TrimSpace(l1), strings.TrimSpace(l2))
+		case "7":
+			fmt.Print("Ref (AAAA-MM): ")
+			l, _ := reader.ReadString('\n')
+			ref := strings.TrimSpace(l)
+			if ref == "" {
+				ref = strings.TrimPrefix(localLatestRef(cfg.DataDir), "ref=")
+			}
+			runPromote(ref)
+		case "8":
+			runPipeline()
+		case "0", "q", "quit", "exit":
+			fmt.Println("Até logo!")
+			return
+		default:
+			fmt.Println("Opção inválida.")
+		}
+		fmt.Println("\nPressione ENTER para continuar...")
+		reader.ReadString('\n')
+	}
+}
+
+func recommend(raws, silvers []string, st state.State) string {
+	if len(raws) == 0 {
+		return "2) discover → 3) download (nenhum raw ainda)"
+	}
+	// verifica .part
+	for _, r := range raws {
+		parts, _ := filepath.Glob(filepath.Join(r, "*.part"))
+		if len(parts) > 0 {
+			return "3) download " + filepath.Base(r) + " (há .part pendentes — resume)"
+		}
+	}
+	// raw existe mas silver vazio ou pequeno
+	if len(silvers) == 0 {
+		last := ""
+		for _, r := range raws {
+			base := filepath.Base(r)
+			if base > last {
+				last = base
+			}
+		}
+		return "4) convert " + strings.TrimPrefix(last, "ref=") + " (raw 37/37 pronto, silver vazio)"
+	}
+	// silver pequeno (só _stats)
+	for _, s := range silvers {
+		sz := dirSize(s)
+		if sz < 1024*1024 {
+			return "4) convert — silver " + filepath.Base(s) + " muito pequeno (" + formatBytes(sz) + ")"
+		}
+	}
+	// current falta
+	if st.UltimoRefProcessado == "" {
+		return "7) promote ou 8) run (silver existe mas state vazio)"
+	}
+	return "8) run (verifica novo mês) ou 1) status para detalhes"
+}
+
+func localLatestRef(dataDir string) string {
+	raws, _ := filepath.Glob(filepath.Join(dataDir, "raw", "ref=*"))
+	max := ""
+	for _, r := range raws {
+		base := filepath.Base(r)
+		if base > max {
+			max = base
+		}
+	}
+	return max
+}
+
 func checkDisk(dataDir string) error {
 	_ = os.MkdirAll(dataDir, 0o755)
 	// ponytail: usar syscall.Statfs quando disponível; fallback: não bloqueia sem syscall
@@ -408,4 +628,21 @@ func isStaleLock(path string) bool {
 		return false
 	}
 	return time.Since(fi.ModTime()) > 4*time.Hour
+}
+
+func isLockOrphan(path string) bool {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	s := strings.TrimSpace(string(b))
+	if s == "" {
+		return false
+	}
+	pid, err := strconv.Atoi(s)
+	if err != nil || pid <= 0 {
+		return false
+	}
+	_, err = os.Stat(filepath.Join("/proc", strconv.Itoa(pid)))
+	return os.IsNotExist(err)
 }

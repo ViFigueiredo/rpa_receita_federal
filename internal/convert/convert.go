@@ -23,7 +23,7 @@ func BuildEmpresasSQL(csvPattern, outPath, ref string) string {
 	// columns explícito sem auto_detect; tipos brutos VARCHAR para conversão manual
 	cols := `{'cnpj_basico':'VARCHAR','razao_social':'VARCHAR','natureza_juridica':'VARCHAR','qualificacao_responsavel':'VARCHAR','capital_social':'VARCHAR','porte_empresa':'VARCHAR','ente_federativo':'VARCHAR'}`
 	return fmt.Sprintf(
-		`COPY (SELECT cnpj_basico, razao_social, natureza_juridica::USMALLINT AS natureza_juridica, qualificacao_responsavel::USMALLINT AS qualificacao_responsavel, CASE WHEN capital_social='' THEN NULL ELSE replace(capital_social,',','.')::DECIMAL(16,2) END AS capital_social, porte_empresa::UTINYINT AS porte_empresa, NULLIF(ente_federativo,'') AS ente_federativo, 'rfb' AS fonte, '%s' AS ref_mes, now() AS coletado_em FROM read_csv('%s', header=false, delim=';', encoding='ISO-8859-1', columns=%s, nullstr='', auto_detect=false)) TO '%s' (FORMAT PARQUET, COMPRESSION ZSTD);`,
+		`COPY (SELECT cnpj_basico, razao_social, natureza_juridica::USMALLINT AS natureza_juridica, qualificacao_responsavel::USMALLINT AS qualificacao_responsavel, CASE WHEN capital_social='' THEN NULL ELSE replace(capital_social,',','.')::DECIMAL(16,2) END AS capital_social, porte_empresa::UTINYINT AS porte_empresa, NULLIF(ente_federativo,'') AS ente_federativo, 'rfb' AS fonte, '%s' AS ref_mes, now() AS coletado_em FROM read_csv('%s', header=false, delim=';', encoding='latin-1', columns=%s, nullstr='', auto_detect=false, strict_mode=false, quote='"', escape='"')) TO '%s' (FORMAT PARQUET, COMPRESSION ZSTD);`,
 		escapeSQL(ref), escapeSQL(csvPattern), cols, escapeSQL(outPath),
 	)
 }
@@ -33,7 +33,7 @@ func BuildEstabelecimentosSQL(csvPattern, outDir, ref string) string {
 	cols := `{'cnpj_basico':'VARCHAR','cnpj_ordem':'VARCHAR','cnpj_dv':'VARCHAR','identificador_matriz_filial':'VARCHAR','nome_fantasia':'VARCHAR','situacao_cadastral':'VARCHAR','data_situacao_cadastral':'VARCHAR','motivo_situacao_cadastral':'VARCHAR','nome_cidade_exterior':'VARCHAR','pais':'VARCHAR','data_inicio_atividade':'VARCHAR','cnae_fiscal_principal':'VARCHAR','cnae_fiscal_secundaria':'VARCHAR','tipo_logradouro':'VARCHAR','logradouro':'VARCHAR','numero':'VARCHAR','complemento':'VARCHAR','bairro':'VARCHAR','cep':'VARCHAR','uf':'VARCHAR','municipio':'VARCHAR','ddd1':'VARCHAR','telefone1':'VARCHAR','ddd2':'VARCHAR','telefone2':'VARCHAR','ddd_fax':'VARCHAR','fax':'VARCHAR','correio_eletronico':'VARCHAR','situacao_especial':'VARCHAR','data_situacao_especial':'VARCHAR'}`
 	// conversões: 00000000→NULL, cep sem máscara (- removido), cnpj_completo concatenado
 	return fmt.Sprintf(
-		`COPY (SELECT cnpj_basico, cnpj_ordem, cnpj_dv, cnpj_basico||cnpj_ordem||cnpj_dv AS cnpj_completo, identificador_matriz_filial::UTINYINT AS identificador_matriz_filial, nome_fantasia, situacao_cadastral::UTINYINT AS situacao_cadastral, CASE WHEN data_situacao_cadastral='00000000' OR data_situacao_cadastral='' THEN NULL ELSE strptime(data_situacao_cadastral,'%%Y%%m%%d')::DATE END AS data_situacao_cadastral, motivo_situacao_cadastral::USMALLINT AS motivo, pais::USMALLINT AS pais, CASE WHEN data_inicio_atividade='00000000' OR data_inicio_atividade='' THEN NULL ELSE strptime(data_inicio_atividade,'%%Y%%m%%d')::DATE END AS data_inicio_atividade, cnae_fiscal_principal::UINTEGER AS cnae_principal, cnae_fiscal_secundaria, tipo_logradouro, logradouro, numero, complemento, bairro, replace(cep,'-','') AS cep, uf, municipio::UINTEGER AS municipio, ddd1, telefone1, ddd2, telefone2, ddd_fax, fax, correio_eletronico, situacao_especial, CASE WHEN data_situacao_especial='00000000' OR data_situacao_especial='' THEN NULL ELSE strptime(data_situacao_especial,'%%Y%%m%%d')::DATE END AS data_situacao_especial, 'rfb' AS fonte, '%s' AS ref_mes, now() AS coletado_em FROM read_csv('%s', header=false, delim=';', encoding='ISO-8859-1', columns=%s, nullstr='', auto_detect=false)) TO '%s' (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (uf));`,
+		`COPY (SELECT cnpj_basico, cnpj_ordem, cnpj_dv, cnpj_basico||cnpj_ordem||cnpj_dv AS cnpj_completo, identificador_matriz_filial::UTINYINT AS identificador_matriz_filial, nome_fantasia, situacao_cadastral::UTINYINT AS situacao_cadastral, CASE WHEN data_situacao_cadastral IN ('', '0', '00000000') OR length(data_situacao_cadastral) != 8 THEN NULL ELSE try_strptime(data_situacao_cadastral,'%%Y%%m%%d')::DATE END AS data_situacao_cadastral, motivo_situacao_cadastral::USMALLINT AS motivo, pais::USMALLINT AS pais, CASE WHEN data_inicio_atividade IN ('', '0', '00000000') OR length(data_inicio_atividade) != 8 THEN NULL ELSE try_strptime(data_inicio_atividade,'%%Y%%m%%d')::DATE END AS data_inicio_atividade, cnae_fiscal_principal::UINTEGER AS cnae_principal, cnae_fiscal_secundaria, tipo_logradouro, logradouro, numero, complemento, bairro, replace(cep,'-','') AS cep, uf, municipio::UINTEGER AS municipio, ddd1, telefone1, ddd2, telefone2, ddd_fax, fax, correio_eletronico, situacao_especial, CASE WHEN data_situacao_especial IN ('', '0', '00000000') OR length(data_situacao_especial) != 8 THEN NULL ELSE try_strptime(data_situacao_especial,'%%Y%%m%%d')::DATE END AS data_situacao_especial, 'rfb' AS fonte, '%s' AS ref_mes, now() AS coletado_em FROM read_csv('%s', header=false, delim=';', encoding='latin-1', columns=%s, nullstr='', auto_detect=false, strict_mode=false, quote='"', escape='"')) TO '%s' (FORMAT PARQUET, COMPRESSION ZSTD, PARTITION_BY (uf));`,
 		escapeSQL(ref), escapeSQL(csvPattern), cols, escapeSQL(outDir),
 	)
 }
@@ -113,62 +113,35 @@ func Convert(ctx context.Context, dataDir, ref string) error {
 		return err
 	}
 	// descobre CSVs (prioriza tmp descompactado, fallback raw)
+	// RFB interno: K3241.K03200Y0.D61010.EMPRECSV / ESTABELE / SOCIOCSV (sem .CSV)
 	csvBase := csvTmp
-	if files, _ := filepath.Glob(filepath.Join(csvTmp, "*.CSV")); len(files) == 0 {
-		if files2, _ := filepath.Glob(filepath.Join(csvTmp, "*.csv")); len(files2) == 0 {
+	if len(listCSVFiles(csvTmp)) == 0 {
+		if len(listCSVFiles(rawDir)) > 0 {
 			csvBase = rawDir
 		}
 	}
 
 	// ponytail: migrar para go-duckdb se precisar streaming/UDF
 	var sqls []string
-	if matches, _ := filepath.Glob(filepath.Join(csvBase, "Empresas*.CSV")); len(matches) > 0 {
-		matches2, _ := filepath.Glob(filepath.Join(csvBase, "Empresas*.csv"))
-		matches = append(matches, matches2...)
-		if len(matches) > 0 {
-			pat := filepath.Join(csvBase, "Empresas*.CSV")
-			// duckdb glob precisa pattern com wildcard
-			if len(matches2) > 0 {
-				pat = filepath.Join(csvBase, "Empresas*.*")
-			}
-			out := filepath.Join(tmpSilver, "empresas.parquet")
-			sqls = append(sqls, BuildEmpresasSQL(pat, out, ref))
-		}
+	if hasEmpresas(csvBase) {
+		// DuckDB read_csv aceita glob; usa *EMPRE* para pegar RFB e testes
+		pat := filepath.Join(csvBase, "*EMPRE*")
+		out := filepath.Join(tmpSilver, "empresas.parquet")
+		sqls = append(sqls, BuildEmpresasSQL(pat, out, ref))
 	}
-	if matches, _ := filepath.Glob(filepath.Join(csvBase, "Estabelecimentos*.CSV")); len(matches) > 0 {
-		matches2, _ := filepath.Glob(filepath.Join(csvBase, "Estabelecimentos*.csv"))
-		matches = append(matches, matches2...)
-		if len(matches) > 0 {
-			pat := filepath.Join(csvBase, "Estabelecimentos*.CSV")
-			if len(matches2) > 0 {
-				pat = filepath.Join(csvBase, "Estabelecimentos*.*")
-			}
-			outDir := filepath.Join(tmpSilver, "estabelecimentos")
-			_ = os.MkdirAll(outDir, 0o755)
-			sqls = append(sqls, BuildEstabelecimentosSQL(pat, outDir, ref))
-		}
+	if hasEstabelecimentos(csvBase) {
+		pat := filepath.Join(csvBase, "*ESTABELE*")
+		outDir := filepath.Join(tmpSilver, "estabelecimentos")
+		_ = os.MkdirAll(outDir, 0o755)
+		sqls = append(sqls, BuildEstabelecimentosSQL(pat, outDir, ref))
 	}
 	if len(sqls) == 0 {
-		// fallback genérico: qualquer CSV → parquet genérico (útil para testes)
-		if pats, _ := filepath.Glob(filepath.Join(csvBase, "*.CSV")); len(pats) == 0 {
-			pats, _ = filepath.Glob(filepath.Join(csvBase, "*.csv"))
-			if len(pats) == 0 {
-				pats, _ = filepath.Glob(filepath.Join(rawDir, "*.CSV"))
-			}
-			if len(pats) == 0 {
-				pats, _ = filepath.Glob(filepath.Join(rawDir, "*.csv"))
-			}
-			if len(pats) > 0 {
-				pat := filepath.Join(csvBase, "*.CSV")
-				out := filepath.Join(tmpSilver, "empresas.parquet")
-				sqls = append(sqls, BuildEmpresasSQL(pat, out, ref))
-			} else {
-				return fmt.Errorf("convert: nenhum CSV encontrado em %s", csvBase)
-			}
-		} else {
-			pat := filepath.Join(csvBase, "*.CSV")
+		if len(listCSVFiles(csvBase)) > 0 {
+			pat := filepath.Join(csvBase, "*")
 			out := filepath.Join(tmpSilver, "empresas.parquet")
 			sqls = append(sqls, BuildEmpresasSQL(pat, out, ref))
+		} else {
+			return fmt.Errorf("convert: nenhum CSV encontrado em %s", csvBase)
 		}
 	}
 
@@ -208,6 +181,39 @@ func Convert(ctx context.Context, dataDir, ref string) error {
 	}
 	_ = os.RemoveAll(csvTmp)
 	return nil
+}
+
+func listCSVFiles(dir string) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		n := strings.ToUpper(e.Name())
+		if strings.Contains(n, "EMPRE") || strings.Contains(n, "ESTABELE") || strings.Contains(n, "SOCIO") || strings.Contains(n, "SIMPLES") || strings.HasSuffix(n, ".CSV") || strings.HasSuffix(n, "CSV") {
+			out = append(out, filepath.Join(dir, e.Name()))
+		}
+	}
+	return out
+}
+
+func hasEmpresas(dir string) bool {
+	for _, f := range listCSVFiles(dir) {
+		if strings.Contains(strings.ToUpper(filepath.Base(f)), "EMPRE") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasEstabelecimentos(dir string) bool {
+	for _, f := range listCSVFiles(dir) {
+		if strings.Contains(strings.ToUpper(filepath.Base(f)), "ESTABELE") {
+			return true
+		}
+	}
+	return false
 }
 
 func escapeSQL(s string) string { return strings.ReplaceAll(s, "'", "''") }

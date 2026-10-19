@@ -10,7 +10,7 @@ import (
 
 func TestBuildEmpresasSQL(t *testing.T) {
 	sql := BuildEmpresasSQL("/tmp/*.CSV", "/tmp/out.parquet", "2024-10")
-	mustContain := []string{"read_csv", "delim=';'", "ISO-8859-1", "COMPRESSION ZSTD", "PARQUET", "replace(capital_social", "2024-10", "ZSTD", "columns="}
+	mustContain := []string{"read_csv", "delim=';'", "latin-1", "COMPRESSION ZSTD", "PARQUET", "replace(capital_social", "2024-10", "ZSTD", "columns="}
 	for _, s := range mustContain {
 		if !strings.Contains(sql, s) {
 			t.Errorf("SQL deve conter %q\nsql=%s", s, sql)
@@ -37,7 +37,7 @@ func TestConvert_MockDuckDB(t *testing.T) {
 	ref := "2024-10"
 	rawDir := filepath.Join(dir, "raw", "ref="+ref)
 	_ = os.MkdirAll(rawDir, 0o755)
-	// cria CSV fake ISO-8859-1 simples
+	// cria CSV fake latin-1 simples
 	csv := "12345678;Empresa Teste;123;123;1000,50;1;\n"
 	_ = os.WriteFile(filepath.Join(rawDir, "Empresas0.csv"), []byte(csv), 0o644)
 
