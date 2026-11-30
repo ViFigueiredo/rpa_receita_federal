@@ -58,6 +58,8 @@ Nota: diretórios criados conforme necessidade. Ver `docs/SDD.md §5` para layou
 ### Variáveis de Ambiente
 
 | Var | Default | Descrição |
+|---|---|---|
+| `DATA_DIR` | `./data/cnpj` | raiz de dados (prod: `/data/cnpj` via env/volume) |
 | `CNPJ_BASE_URL` | `https://arquivos.receitafederal.gov.br/public.php/webdav/` | base WebDAV (validado 2026-10: 44 refs, 37 ZIPs) |
 | `CNPJ_FALLBACK_URL` | `https://dadosabertos.rfb.gov.br/CNPJ/` | fallback HTML (instável) |
 | `PARALLELISM` | `4` | conexões paralelas download |
@@ -111,7 +113,7 @@ Nota: diretórios criados conforme necessidade. Ver `docs/SDD.md §5` para layou
 ## 9. Testes
 
 - Framework: `go test` (stdlib `testing`).
-- **Baseline (contagem canônica mora aqui — não espalhar em `docs/` ou `MEMORIES.md`)**: a preencher rodando `go test ./...` quando houver testes (formato: `N testes, N pacotes, 100% passing`).
+- **Baseline (contagem canônica mora aqui — não espalhar em `docs/` ou `MEMORIES.md`)**: `21 testes, 7 pacotes, 100% passing` (2026-11-30; `cmd/cnpj-pipeline` sem testes).
 - Padrão: `table-driven` para regras de negócio; `httptest` para HTTP; `t.TempDir()` para filesystem.
 - Regra: features complexas incluem testes; bugs críticos incluem regressão. Trivial 1-liner não exige teste; lógica não-trivial deixa 1 check executável.
 
