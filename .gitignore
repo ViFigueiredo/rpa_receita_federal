@@ -1,4 +1,5 @@
-/data/
+# cnpj data (local ./data/cnpj; prod /data/cnpj via volume/env)
+data/
 *.log
 .tmp/
 work/.tmp/

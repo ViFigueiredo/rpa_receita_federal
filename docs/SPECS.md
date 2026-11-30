@@ -25,7 +25,7 @@ Fora de Fase 1 = Fase 2..6. Postgres/ClickHouse/Redis só em fase futura se garg
 
 ## Arquitetura pastas (projeto inteiro)
 ```
-DATA_DIR=/data/cnpj (env)
+DATA_DIR=./data/cnpj (local; prod /data/cnpj via env)
 ├── raw/ref=AAAA-MM/            # ZIPs imutáveis + _manifest.json
 ├── silver/
 │   ├── ref=AAAA-MM/            # receitas silver (SDD §5-§6)

@@ -23,11 +23,9 @@ Fora escopo: API, gold desnormalizado, fontes externas, scoring.
 - Partição `ref=AAAA-MM/`, ponteiro `current` só após validação.
 
 ## 4 Fonte de dados
-- Primária decidida: `https://dadosabertos.rfb.gov.br/CNPJ/`
-- Fallback: `https://arquivos.receitafederal.gov.br/index.php/s/YggdBLfdninEJX9`
+- Primária: `https://arquivos.receitafederal.gov.br/public.php/webdav/{yyyy-mm}/` (Nextcloud WebDAV PROPFIND, auth `YggdBLfdninEJX9:`) — **validado 2026-10: 37 ZIPs, download+unzip OK, 44 pastas yyyy-mm até 2026-10**
+- Fallback: `https://dadosabertos.rfb.gov.br/CNPJ/{yyyy-mm}/` (HTML, instável — timeout atual)
 - Fallback 2: `dados.gov.br/dataset/cadastro-nacional-da-pessoa-juridica-cnpj`
-- Layout oficial: `https://www.gov.br/receitafederal/dados/cnpj-metadados.pdf` (NOVO LAYOUT, 6 pág)
-- Arquivos: `Empresas[0-9].zip`, `Estabelecimentos[0-9].zip`, `Socios[0-9].zip`, `Simples.zip`, `Cnaes.zip`, `Motivos.zip`, `Municipios.zip`, `Naturezas.zip`, `Paises.zip`, `Qualificacoes.zip`
 - Formato: CSV sem header, `;`, `ISO-8859-1`, datas `AAAAMMDD` (`00000000` = NULL), decimais vírgula, CPF sócio mascarado
 
 ### 4.1 Ordem colunas (do PDF — `columns={}` explícito, sem auto_detect)
@@ -39,7 +37,7 @@ Fora escopo: API, gold desnormalizado, fontes externas, scoring.
 
 ## 5 Arquitetura pastas
 ```
-DATA_DIR=/data/cnpj
+DATA_DIR=./data/cnpj (local; prod /data/cnpj via env)  # override: DATA_DIR=/data/cnpj
 ├── raw/ref=AAAA-MM/          # ZIPs imutáveis + _manifest.json
 ├── silver/ref=AAAA-MM/       # Parquet tipado + _stats.json + _eventos_mudanca.parquet
 ├── current -> silver/ref=AAAA-MM  # symlink atômico

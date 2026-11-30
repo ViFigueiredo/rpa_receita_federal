@@ -12,7 +12,7 @@ Este documento é a **fonte única de verdade** do projeto. Arquivos específico
 - **Gerenciador**: `go mod` (sem `GOPATH`)
 - **Motor analítico**: DuckDB CLI via `exec` (sem CGO; `CGO_ENABLED=0`). Ver `docs/SDD.md §6` para recomendação CLI vs `go-duckdb`
 - **Formato**: Parquet com compressão `zstd`, CSV origem `ISO-8859-1`, `;`
-- **Infra**: Docker + Docker Swarm (VPS própria), volume `DATA_DIR=/data/cnpj`
+- **Infra**: Docker + Docker Swarm (VPS própria), volume `DATA_DIR=./data/cnpj` (local) / `/data/cnpj` (prod via `DATA_DIR=/data/cnpj` ou volume)
 - **Banco analítico**: DuckDB sobre Parquet. **NÃO** usar SQL Server neste projeto. **NÃO** adicionar Postgres/ClickHouse/Redis nesta fase — só com gargalo real futuro (ver SDD §3)
 - **Monitoramento**: logs JSON estruturados + `_stats.json` por etapa; Prometheus/Sentry fora de escopo agora
 - **Testes**: `go test ./...` — obrigatório para novas features e regressão de bugs críticos (ver §9)
@@ -52,17 +52,16 @@ Nota: diretórios criados conforme necessidade. Ver `docs/SDD.md §5` para layou
 | `go test ./...` | testes unitários |
 | `go vet ./...` | verificação estática mínima |
 | `docker build -t cnpj-pipeline .` | build imagem |
-| `docker run --rm -v /data/cnpj:/data/cnpj cnpj-pipeline run` | execução job |
-
+| `docker run --rm -v $(pwd)/data/cnpj:/data/cnpj -e DATA_DIR=/data/cnpj cnpj-pipeline run` | execução job (prod) |
 ## 5. Configuração e Integrações
 
 ### Variáveis de Ambiente
 
 | Var | Default | Descrição |
 |---|---|---|
-| `DATA_DIR` | `/data/cnpj` | raiz de dados |
-| `CNPJ_BASE_URL` | `https://dadosabertos.rfb.gov.br/CNPJ/` | base primária |
-| `CNPJ_FALLBACK_URL` | share Nextcloud `YggdBLfdninEJX9` | fallback 1 |
+| `DATA_DIR` | `./data/cnpj` | raiz de dados (prod: `/data/cnpj` via env/volume) |
+| `CNPJ_BASE_URL` | `https://arquivos.receitafederal.gov.br/public.php/webdav/` | base WebDAV (validado 2026-10: 44 refs, 37 ZIPs) |
+| `CNPJ_FALLBACK_URL` | `https://dadosabertos.rfb.gov.br/CNPJ/` | fallback HTML (instável) |
 | `PARALLELISM` | `4` | conexões paralelas download |
 | `RETRY_MAX` | `5` | tentativas por arquivo |
 | `FORCE_PROMOTE` | `0` | `1` libera promoção mesmo se validação falhar |
@@ -114,7 +113,7 @@ Nota: diretórios criados conforme necessidade. Ver `docs/SDD.md §5` para layou
 ## 9. Testes
 
 - Framework: `go test` (stdlib `testing`).
-- **Baseline (contagem canônica mora aqui — não espalhar em `docs/` ou `MEMORIES.md`)**: a preencher rodando `go test ./...` quando houver testes (formato: `N testes, N pacotes, 100% passing`).
+- **Baseline (contagem canônica mora aqui — não espalhar em `docs/` ou `MEMORIES.md`)**: `21 testes, 7 pacotes, 100% passing` (2026-11-30; `cmd/cnpj-pipeline` sem testes).
 - Padrão: `table-driven` para regras de negócio; `httptest` para HTTP; `t.TempDir()` para filesystem.
 - Regra: features complexas incluem testes; bugs críticos incluem regressão. Trivial 1-liner não exige teste; lógica não-trivial deixa 1 check executável.
 
