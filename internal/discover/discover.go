@@ -2,6 +2,7 @@ package discover
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -65,22 +66,25 @@ func CheckNew(ultimoRef, latest string) bool {
 	return ultimoRef != latest
 }
 
-// DiscoverWithFallback tenta cada URL em ordem até obter refs não-vazias
+// DiscoverWithFallback tenta cada URL em ordem até obter refs não-vazias.
+// Falhas de todas as fontes são agregadas: a causa da primária nunca fica
+// escondida atrás do erro do último fallback.
 func DiscoverWithFallback(ctx context.Context, client *http.Client, urls []string) ([]string, string, error) {
-	var lastErr error
+	if len(urls) == 0 {
+		return nil, "", fmt.Errorf("discover: nenhuma URL fornecida")
+	}
+	errs := make([]error, 0, len(urls))
 	for _, u := range urls {
 		refs, err := ListRefs(ctx, client, u)
 		if err != nil {
-			lastErr = err
+			errs = append(errs, err)
 			continue
 		}
-		if len(refs) > 0 {
-			return refs, u, nil
+		if len(refs) == 0 {
+			errs = append(errs, fmt.Errorf("discover %s: nenhum ref encontrado", u))
+			continue
 		}
-		lastErr = fmt.Errorf("discover %s: nenhum ref encontrado", u)
+		return refs, u, nil
 	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("discover: nenhuma URL fornecida")
-	}
-	return nil, "", lastErr
+	return nil, "", fmt.Errorf("discover: todas as fontes falharam: %w", errors.Join(errs...))
 }

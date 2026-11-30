@@ -21,6 +21,13 @@ import (
 	"github.com/vifigueiredo/rpa_receita_federal/internal/validate"
 )
 
+// O WebDAV da RFB responde PROPFIND em 8–52s; timeouts menores abortavam a
+// fonte primária e deixavam só o fallback (401) como causa aparente.
+const (
+	discoverRequestTimeout = 120 * time.Second
+	discoverTotalTimeout   = 5 * time.Minute
+)
+
 func main() {
 	if len(os.Args) < 2 {
 		runMenu()
@@ -98,9 +105,9 @@ Env: DATA_DIR, CNPJ_BASE_URL, CNPJ_FALLBACK_URL, PARALLELISM, RETRY_MAX, FORCE_P
 func runDiscover() {
 	cfg := config.Load()
 	fmt.Printf("→ discover em %s ...\n", cfg.BaseURL)
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := &http.Client{Timeout: discoverRequestTimeout}
 	urls := []string{cfg.BaseURL, cfg.FallbackURL, "https://dados.gov.br/dataset/cadastro-nacional-da-pessoa-juridica-cnpj"}
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), discoverTotalTimeout)
 	defer cancel()
 	refs, used, err := discover.DiscoverWithFallback(ctx, client, urls)
 	if err != nil {
@@ -245,7 +252,8 @@ func runPipeline() {
 		f.Close()
 		_ = os.Remove(lockPath)
 	}()
-	client := &http.Client{Timeout: 15 * time.Second}
+	// discover usa timeout próprio: o client de download (dlClient) fica abaixo.
+	client := &http.Client{Timeout: discoverRequestTimeout}
 	urls := []string{cfg.BaseURL, cfg.FallbackURL, "https://dados.gov.br/dataset/cadastro-nacional-da-pessoa-juridica-cnpj"}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Hour)
 	defer cancel()
