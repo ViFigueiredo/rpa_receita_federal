@@ -12,6 +12,9 @@ import (
 	"strings"
 )
 
+// stripBufferSize define o bloco de leitura do stripping C1 (arquivos RFB têm até 7 GB).
+const stripBufferSize = 64 * 1024
+
 // DuckDBBin permite mock em testes (ex: "echo")
 var DuckDBBin = "duckdb"
 
@@ -38,12 +41,17 @@ func BuildEstabelecimentosSQL(csvPattern, outDir, ref string) string {
 	)
 }
 
+// runDuckDB executa SQL no DuckDB CLI com -bail: sem a flag, o binário 1.2.2
+// retorna exit 0 mesmo quando o SQL falha (erro só em stderr).
+// O binário vem de DuckDBBin, sobrescrito por DUCKDB_BIN nos testes; o SQL é
+// passado como argv (sem shell), então não há injeção de comando.
 func runDuckDB(ctx context.Context, sql string) error {
 	bin := DuckDBBin
 	if v := os.Getenv("DUCKDB_BIN"); v != "" {
 		bin = v
 	}
-	cmd := exec.CommandContext(ctx, bin, "-c", sql)
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
+	cmd := exec.CommandContext(ctx, bin, "-bail", "-c", sql)
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
@@ -52,46 +60,112 @@ func runDuckDB(ctx context.Context, sql string) error {
 	return nil
 }
 
-// UnzipToTmp extrai ZIPs de srcDir para dstDir
-func UnzipToTmp(srcDir, dstDir string) error {
-	zips, _ := filepath.Glob(filepath.Join(srcDir, "*.zip"))
-	zips2, _ := filepath.Glob(filepath.Join(srcDir, "*.ZIP"))
-	zips = append(zips, zips2...)
+// StripC1 copia src para dst em streaming, omitindo bytes do bloco C1
+// (0x80–0x9F). CSVs da RFB podem conter esses bytes; o leitor latin-1 do
+// DuckDB rejeita o arquivo inteiro ao encontrá-los.
+// Retorna quantos bytes foram removidos.
+func StripC1(dst io.Writer, src io.Reader) (removed int64, err error) {
+	buf := make([]byte, stripBufferSize)
+	kept := make([]byte, 0, stripBufferSize)
+	for {
+		n, readErr := src.Read(buf)
+		if n > 0 {
+			kept = kept[:0]
+			for _, b := range buf[:n] {
+				if b >= 0x80 && b <= 0x9f {
+					removed++
+					continue
+				}
+				kept = append(kept, b)
+			}
+			if len(kept) > 0 {
+				if _, writeErr := dst.Write(kept); writeErr != nil {
+					return removed, fmt.Errorf("strip c1: escrita: %w", writeErr)
+				}
+			}
+		}
+		if readErr == io.EOF {
+			return removed, nil
+		}
+		if readErr != nil {
+			return removed, fmt.Errorf("strip c1: leitura: %w", readErr)
+		}
+	}
+}
+
+// UnzipToTmp extrai ZIPs de srcDir para dstDir aplicando StripC1 em cada
+// arquivo. Retorna o total de bytes C1 removidos.
+func UnzipToTmp(srcDir, dstDir string) (int64, error) {
+	zips, err := filepath.Glob(filepath.Join(srcDir, "*.zip"))
+	if err != nil {
+		return 0, fmt.Errorf("unzip glob %s: %w", srcDir, err)
+	}
+	upperZips, err := filepath.Glob(filepath.Join(srcDir, "*.ZIP"))
+	if err != nil {
+		return 0, fmt.Errorf("unzip glob %s: %w", srcDir, err)
+	}
+	zips = append(zips, upperZips...)
 	if len(zips) == 0 {
-		return nil
+		return 0, nil
 	}
 	if err := os.MkdirAll(dstDir, 0o755); err != nil {
-		return err
+		return 0, fmt.Errorf("unzip mkdir %s: %w", dstDir, err)
 	}
+	var totalRemoved int64
 	for _, zp := range zips {
-		r, err := zip.OpenReader(zp)
+		removed, err := unzipFile(zp, dstDir)
+		totalRemoved += removed
 		if err != nil {
-			return fmt.Errorf("unzip open %s: %w", zp, err)
+			return totalRemoved, err
 		}
-		for _, f := range r.File {
-			name := filepath.Base(f.Name)
-			if name == "" {
-				continue
-			}
-			rc, err := f.Open()
-			if err != nil {
-				r.Close()
-				return err
-			}
-			out := filepath.Join(dstDir, name)
-			w, err := os.Create(out)
-			if err != nil {
-				rc.Close()
-				r.Close()
-				return err
-			}
-			_, _ = io.Copy(w, rc)
-			w.Close()
-			rc.Close()
-		}
-		r.Close()
 	}
-	return nil
+	return totalRemoved, nil
+}
+
+// unzipFile extrai um ZIP aplicando StripC1; retorna os bytes C1 removidos.
+func unzipFile(zipPath, dstDir string) (int64, error) {
+	r, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return 0, fmt.Errorf("unzip open %s: %w", zipPath, err)
+	}
+	defer r.Close()
+
+	var totalRemoved int64
+	for _, f := range r.File {
+		name := filepath.Base(f.Name)
+		if name == "" {
+			continue
+		}
+		removed, err := unzipEntry(f, filepath.Join(dstDir, name))
+		totalRemoved += removed
+		if err != nil {
+			return totalRemoved, err
+		}
+	}
+	return totalRemoved, nil
+}
+
+// unzipEntry extrai uma entrada do ZIP para outPath aplicando StripC1.
+func unzipEntry(f *zip.File, outPath string) (int64, error) {
+	rc, err := f.Open()
+	if err != nil {
+		return 0, fmt.Errorf("unzip read %s: %w", f.Name, err)
+	}
+	defer rc.Close()
+
+	w, err := os.Create(outPath)
+	if err != nil {
+		return 0, fmt.Errorf("unzip create %s: %w", outPath, err)
+	}
+	removed, copyErr := StripC1(w, rc)
+	closeErr := w.Close()
+	if copyErr != nil {
+		return removed, fmt.Errorf("unzip copia %s: %w", outPath, copyErr)
+	}
+	if closeErr != nil {
+		return removed, fmt.Errorf("unzip close %s: %w", outPath, closeErr)
+	}
+	return removed, nil
 }
 
 // Convert orquestra CSV→Parquet para ref (idempotente: skip se silver já existe e válido)
@@ -105,12 +179,21 @@ func Convert(ctx context.Context, dataDir, ref string) error {
 	if _, err := os.Stat(filepath.Join(silverDir, "_stats.json")); err == nil {
 		return nil
 	}
-	if err := os.MkdirAll(tmpSilver, 0o755); err != nil {
-		return err
+	// .tmp residual de execução interrompida faz o COPY PARTITION_BY falhar
+	// (diretório não vazio); começa sempre limpo e limpa ao sair. Após o
+	// rename bem-sucedido tmpSilver não existe mais e o RemoveAll é no-op.
+	if err := os.RemoveAll(tmpSilver); err != nil {
+		return fmt.Errorf("convert limpa %s: %w", tmpSilver, err)
 	}
-	// unzip se necessário
-	if err := UnzipToTmp(rawDir, csvTmp); err != nil {
-		return err
+	if err := os.MkdirAll(tmpSilver, 0o755); err != nil {
+		return fmt.Errorf("convert mkdir %s: %w", tmpSilver, err)
+	}
+	defer os.RemoveAll(tmpSilver)
+	defer os.RemoveAll(csvTmp)
+	// unzip se necessário (StripC1 remove bytes C1 que o leitor latin-1 rejeita)
+	c1Removidos, err := UnzipToTmp(rawDir, csvTmp)
+	if err != nil {
+		return fmt.Errorf("convert unzip %s: %w", rawDir, err)
 	}
 	// descobre CSVs (prioriza tmp descompactado, fallback raw)
 	// RFB interno: K3241.K03200Y0.D61010.EMPRECSV / ESTABELE / SOCIOCSV (sem .CSV)
@@ -132,7 +215,9 @@ func Convert(ctx context.Context, dataDir, ref string) error {
 	if hasEstabelecimentos(csvBase) {
 		pat := filepath.Join(csvBase, "*ESTABELE*")
 		outDir := filepath.Join(tmpSilver, "estabelecimentos")
-		_ = os.MkdirAll(outDir, 0o755)
+		if err := os.MkdirAll(outDir, 0o755); err != nil {
+			return fmt.Errorf("convert mkdir %s: %w", outDir, err)
+		}
 		sqls = append(sqls, BuildEstabelecimentosSQL(pat, outDir, ref))
 	}
 	if len(sqls) == 0 {
@@ -158,9 +243,14 @@ func Convert(ctx context.Context, dataDir, ref string) error {
 	}
 
 	// _stats.json mínimo
-	stats := map[string]any{"ref": ref, "sqls": sqls}
-	b, _ := json.MarshalIndent(stats, "", "  ")
-	_ = os.WriteFile(filepath.Join(tmpSilver, "_stats.json"), b, 0o644)
+	stats := map[string]any{"ref": ref, "sqls": sqls, "c1_removidos": c1Removidos}
+	b, err := json.MarshalIndent(stats, "", "  ")
+	if err != nil {
+		return fmt.Errorf("convert stats marshal: %w", err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpSilver, "_stats.json"), b, 0o644); err != nil {
+		return fmt.Errorf("convert stats write: %w", err)
+	}
 
 	// se mock echo, cria arquivos fake para validar header
 	if strings.Contains(os.Getenv("DUCKDB_BIN"), "echo") || os.Getenv("DUCKDB_BIN") == "true" {
@@ -174,12 +264,10 @@ func Convert(ctx context.Context, dataDir, ref string) error {
 	if err := os.Rename(tmpSilver, silverDir); err != nil {
 		// se já existe (race), mantém existente
 		if _, statErr := os.Stat(silverDir); statErr == nil {
-			_ = os.RemoveAll(tmpSilver)
 			return nil
 		}
 		return fmt.Errorf("convert rename: %w", err)
 	}
-	_ = os.RemoveAll(csvTmp)
 	return nil
 }
 

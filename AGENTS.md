@@ -113,7 +113,7 @@ Nota: diretórios criados conforme necessidade. Ver `docs/SDD.md §5` para layou
 ## 9. Testes
 
 - Framework: `go test` (stdlib `testing`).
-- **Baseline (contagem canônica mora aqui — não espalhar em `docs/` ou `MEMORIES.md`)**: `21 testes, 7 pacotes, 100% passing` (2026-11-30; `cmd/cnpj-pipeline` sem testes).
+- **Baseline (contagem canônica mora aqui — não espalhar em `docs/` ou `MEMORIES.md`)**: `28 testes, 7 pacotes, 100% passing` (2026-12-01; testes de integração exigem `duckdb` no PATH, senão `t.Skip`; `cmd/cnpj-pipeline` sem testes).
 - Padrão: `table-driven` para regras de negócio; `httptest` para HTTP; `t.TempDir()` para filesystem.
 - Regra: features complexas incluem testes; bugs críticos incluem regressão. Trivial 1-liner não exige teste; lógica não-trivial deixa 1 check executável.
 
