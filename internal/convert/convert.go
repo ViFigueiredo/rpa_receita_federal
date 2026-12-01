@@ -2,6 +2,7 @@ package convert
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -21,13 +23,47 @@ var DuckDBBin = "duckdb"
 func rawRefDir(dataDir, ref string) string    { return filepath.Join(dataDir, "raw", "ref="+ref) }
 func silverRefDir(dataDir, ref string) string { return filepath.Join(dataDir, "silver", "ref="+ref) }
 
-// BuildEmpresasSQL gera SQL COPY para empresas
-func BuildEmpresasSQL(csvPattern, outPath, ref string) string {
+// empresasBaseSelect monta o SELECT tipado de empresas: fonte única das duas
+// COPYs (empresas.parquet e _descartados/empresas.parquet), sem duplicar a
+// lista de colunas e casts.
+func empresasBaseSelect(csvPattern, ref string) string {
 	// columns explícito sem auto_detect; tipos brutos VARCHAR para conversão manual
 	cols := `{'cnpj_basico':'VARCHAR','razao_social':'VARCHAR','natureza_juridica':'VARCHAR','qualificacao_responsavel':'VARCHAR','capital_social':'VARCHAR','porte_empresa':'VARCHAR','ente_federativo':'VARCHAR'}`
 	return fmt.Sprintf(
-		`COPY (SELECT cnpj_basico, razao_social, natureza_juridica::USMALLINT AS natureza_juridica, qualificacao_responsavel::USMALLINT AS qualificacao_responsavel, CASE WHEN capital_social='' THEN NULL ELSE replace(capital_social,',','.')::DECIMAL(16,2) END AS capital_social, porte_empresa::UTINYINT AS porte_empresa, NULLIF(ente_federativo,'') AS ente_federativo, 'rfb' AS fonte, '%s' AS ref_mes, now() AS coletado_em FROM read_csv('%s', header=false, delim=';', encoding='latin-1', columns=%s, nullstr='', auto_detect=false, strict_mode=false, quote='"', escape='"')) TO '%s' (FORMAT PARQUET, COMPRESSION ZSTD);`,
-		escapeSQL(ref), escapeSQL(csvPattern), cols, escapeSQL(outPath),
+		`SELECT cnpj_basico, razao_social, natureza_juridica::USMALLINT AS natureza_juridica, qualificacao_responsavel::USMALLINT AS qualificacao_responsavel, CASE WHEN capital_social='' THEN NULL ELSE replace(capital_social,',','.')::DECIMAL(16,2) END AS capital_social, porte_empresa::UTINYINT AS porte_empresa, NULLIF(ente_federativo,'') AS ente_federativo, 'rfb' AS fonte, '%s' AS ref_mes, now() AS coletado_em FROM read_csv('%s', header=false, delim=';', encoding='latin-1', columns=%s, nullstr='', auto_detect=false, strict_mode=false, quote='"', escape='"')`,
+		escapeSQL(ref), escapeSQL(csvPattern), cols,
+	)
+}
+
+// empresasRankedSQL rankeia por cnpj_basico e filtra pelo rn. O ranking lê as
+// colunas já tipadas da subquery `base` (natureza_juridica numérica) em vez dos
+// aliases do SELECT interno, que seriam resolvidos como VARCHAR.
+// filter é "rn = 1" (empresas) ou "rn > 1" (descartadas).
+// O ORDER BY cobre todas as colunas de dados: as duas COPYs leem o CSV em
+// passagens separadas e precisam escolher a mesma linha (partição complementar);
+// empate total só ocorre entre linhas idênticas, intercambiáveis.
+func empresasRankedSQL(csvPattern, ref, filter string) string {
+	return fmt.Sprintf(
+		`SELECT * EXCLUDE (rn) FROM (SELECT base.*, row_number() OVER (PARTITION BY cnpj_basico ORDER BY (base.razao_social IS NULL OR base.razao_social = '') ASC, base.natureza_juridica DESC, base.razao_social, base.capital_social DESC NULLS LAST, base.qualificacao_responsavel, base.porte_empresa, base.ente_federativo) AS rn FROM (%s) AS base) WHERE %s`,
+		empresasBaseSelect(csvPattern, ref), filter,
+	)
+}
+
+// BuildEmpresasSQL gera o COPY de empresas.parquet: 1 linha por cnpj_basico,
+// mantendo a melhor duplicata (razao_social preenchida, maior natureza_juridica).
+func BuildEmpresasSQL(csvPattern, outPath, ref string) string {
+	return fmt.Sprintf(
+		`COPY (%s) TO '%s' (FORMAT PARQUET, COMPRESSION ZSTD);`,
+		empresasRankedSQL(csvPattern, ref, "rn = 1"), escapeSQL(outPath),
+	)
+}
+
+// BuildEmpresasDescartadosSQL gera o COPY das linhas preteridas na dedupe
+// (mesmo schema de empresas.parquet, sem a coluna de ranking).
+func BuildEmpresasDescartadosSQL(csvPattern, outPath, ref string) string {
+	return fmt.Sprintf(
+		`COPY (%s) TO '%s' (FORMAT PARQUET, COMPRESSION ZSTD);`,
+		empresasRankedSQL(csvPattern, ref, "rn > 1"), escapeSQL(outPath),
 	)
 }
 
@@ -43,23 +79,52 @@ func BuildEstabelecimentosSQL(csvPattern, outDir, ref string) string {
 	)
 }
 
+// duckDBBin resolve o binário do DuckDB, permitindo mock via DUCKDB_BIN.
+func duckDBBin() string {
+	if v := os.Getenv("DUCKDB_BIN"); v != "" {
+		return v
+	}
+	return DuckDBBin
+}
+
+// duckDBMockado indica execução com DuckDB mockado (DUCKDB_BIN=echo/true):
+// nada roda de fato e os parquets são fabricados pelo próprio Convert.
+func duckDBMockado() bool {
+	bin := os.Getenv("DUCKDB_BIN")
+	return strings.Contains(bin, "echo") || bin == "true"
+}
+
 // runDuckDB executa SQL no DuckDB CLI com -bail: sem a flag, o binário 1.2.2
 // retorna exit 0 mesmo quando o SQL falha (erro só em stderr).
 // O binário vem de DuckDBBin, sobrescrito por DUCKDB_BIN nos testes; o SQL é
 // passado como argv (sem shell), então não há injeção de comando.
 func runDuckDB(ctx context.Context, sql string) error {
-	bin := DuckDBBin
-	if v := os.Getenv("DUCKDB_BIN"); v != "" {
-		bin = v
-	}
 	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
-	cmd := exec.CommandContext(ctx, bin, "-bail", "-c", sql)
+	cmd := exec.CommandContext(ctx, duckDBBin(), "-bail", "-c", sql)
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("duckdb exec: %w\nsql: %s", err, sql)
 	}
 	return nil
+}
+
+// countParquetRows conta linhas pelo metadata do Parquet (sem ler os dados).
+func countParquetRows(ctx context.Context, path string) (int64, error) {
+	sql := fmt.Sprintf("SELECT count(*) FROM read_parquet('%s');", escapeSQL(path))
+	var stderr bytes.Buffer
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command
+	cmd := exec.CommandContext(ctx, duckDBBin(), "-bail", "-csv", "-noheader", "-c", sql)
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return 0, fmt.Errorf("duckdb count %s: %w\nstderr: %s", path, err, strings.TrimSpace(stderr.String()))
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("duckdb count %s: saída %q: %w", path, strings.TrimSpace(string(out)), err)
+	}
+	return n, nil
 }
 
 // StripC1 copia src para dst em streaming, omitindo bytes do bloco C1
@@ -208,11 +273,24 @@ func Convert(ctx context.Context, dataDir, ref string) error {
 
 	// ponytail: migrar para go-duckdb se precisar streaming/UDF
 	var sqls []string
+	var descartadosPath string
+	// addEmpresas enfileira as duas COPYs de empresas: dedupe e descartadas.
+	// As descartadas ficam dentro do tmpSilver, então o rename atômico leva tudo.
+	addEmpresas := func(pattern string) error {
+		sqls = append(sqls, BuildEmpresasSQL(pattern, filepath.Join(tmpSilver, "empresas.parquet"), ref))
+		discDir := filepath.Join(tmpSilver, "_descartados")
+		if err := os.MkdirAll(discDir, 0o755); err != nil {
+			return fmt.Errorf("convert mkdir %s: %w", discDir, err)
+		}
+		descartadosPath = filepath.Join(discDir, "empresas.parquet")
+		sqls = append(sqls, BuildEmpresasDescartadosSQL(pattern, descartadosPath, ref))
+		return nil
+	}
 	if hasEmpresas(csvBase) {
 		// DuckDB read_csv aceita glob; usa *EMPRE* para pegar RFB e testes
-		pat := filepath.Join(csvBase, "*EMPRE*")
-		out := filepath.Join(tmpSilver, "empresas.parquet")
-		sqls = append(sqls, BuildEmpresasSQL(pat, out, ref))
+		if err := addEmpresas(filepath.Join(csvBase, "*EMPRE*")); err != nil {
+			return err
+		}
 	}
 	if hasEstabelecimentos(csvBase) {
 		pat := filepath.Join(csvBase, "*ESTABELE*")
@@ -224,19 +302,18 @@ func Convert(ctx context.Context, dataDir, ref string) error {
 	}
 	if len(sqls) == 0 {
 		if len(listCSVFiles(csvBase)) > 0 {
-			pat := filepath.Join(csvBase, "*")
-			out := filepath.Join(tmpSilver, "empresas.parquet")
-			sqls = append(sqls, BuildEmpresasSQL(pat, out, ref))
+			if err := addEmpresas(filepath.Join(csvBase, "*")); err != nil {
+				return err
+			}
 		} else {
 			return fmt.Errorf("convert: nenhum CSV encontrado em %s", csvBase)
 		}
 	}
 
 	for _, sql := range sqls {
-		// em testes com DUCKDB_BIN=echo, runDuckDB apenas imprime; não valida parquet
-		if strings.Contains(os.Getenv("DUCKDB_BIN"), "echo") {
+		// em testes com DuckDB mockado, runDuckDB apenas imprime; não valida parquet
+		if duckDBMockado() {
 			_ = runDuckDB(ctx, sql)
-			// cria parquet fake com header PAR1 para teste de header
 			continue
 		}
 		if err := runDuckDB(ctx, sql); err != nil {
@@ -244,8 +321,23 @@ func Convert(ctx context.Context, dataDir, ref string) error {
 		}
 	}
 
+	// conta descartadas pelo metadata do parquet (sem reler o CSV)
+	var empresasDescartadas int64
+	if descartadosPath != "" && !duckDBMockado() {
+		n, err := countParquetRows(ctx, descartadosPath)
+		if err != nil {
+			return fmt.Errorf("convert empresas descartadas: %w", err)
+		}
+		empresasDescartadas = n
+	}
+
 	// _stats.json mínimo
-	stats := map[string]any{"ref": ref, "sqls": sqls, "c1_removidos": c1Removidos}
+	stats := map[string]any{
+		"ref":                  ref,
+		"sqls":                 sqls,
+		"c1_removidos":         c1Removidos,
+		"empresas_descartadas": empresasDescartadas,
+	}
 	b, err := json.MarshalIndent(stats, "", "  ")
 	if err != nil {
 		return fmt.Errorf("convert stats marshal: %w", err)
@@ -254,8 +346,8 @@ func Convert(ctx context.Context, dataDir, ref string) error {
 		return fmt.Errorf("convert stats write: %w", err)
 	}
 
-	// se mock echo, cria arquivos fake para validar header
-	if strings.Contains(os.Getenv("DUCKDB_BIN"), "echo") || os.Getenv("DUCKDB_BIN") == "true" {
+	// se mock, cria arquivos fake para validar header
+	if duckDBMockado() {
 		for _, sql := range sqls {
 			if strings.Contains(sql, "empresas.parquet") {
 				_ = os.WriteFile(filepath.Join(tmpSilver, "empresas.parquet"), []byte("PAR1\x00fake\x00PAR1"), 0o644)
