@@ -29,30 +29,92 @@ type Check struct {
 // CountFunc injetável: em produção lê Parquet/DuckDB; em teste usa fixture
 var CountFunc func(dir string) (map[string]int64, error) = defaultCount
 
+// defaultCount conta linhas via DuckDB. Quando empresas.parquet existe, o mês é
+// considerado completo: estabelecimentos também é obrigatório (falha se ausente,
+// sem parquet ou com contagem zero). Sócios ainda não é produzido pela Fase 1,
+// então permanece opcional. Sem empresas.parquet cai no proxy por arquivos.
 func defaultCount(dir string) (map[string]int64, error) {
-	// ponytail: em prod COUNT(*) via DuckDB CLI quando parquet existir; fallback conta arquivos só se duckdb ausente
-	// Tenta DuckDB primeiro; se binário ausente, cai no proxy por arquivos (threshold não dispara — ver Validate)
-	if _, err := os.Stat(filepath.Join(dir, "empresas.parquet")); err == nil {
-		if c, err := duckCount(filepath.Join(dir, "empresas.parquet")); err == nil {
-			m := map[string]int64{"empresas": c}
-			if d, err2 := duckCount(filepath.Join(dir, "estabelecimentos")); err2 == nil {
-				m["estabelecimentos"] = d
-			}
-			if s, err3 := duckCount(filepath.Join(dir, "socios.parquet")); err3 == nil {
-				m["socios"] = s
-			}
-			if _, err4 := os.Stat(filepath.Join(dir, "empresas.parquet")); err4 == nil {
-				if dc, err5 := duckDistinct(filepath.Join(dir, "empresas.parquet"), "cnpj_basico"); err5 == nil {
-					m["empresas_distinct"] = dc
-				}
-			}
-			return m, nil
+	empresasPath := filepath.Join(dir, "empresas.parquet")
+	if _, err := os.Stat(empresasPath); err != nil {
+		m := map[string]int64{}
+		matches, globErr := filepath.Glob(filepath.Join(dir, "*.parquet"))
+		if globErr != nil {
+			return nil, fmt.Errorf("validate: listar parquet %s: %w", dir, globErr)
+		}
+		m["arquivos"] = int64(len(matches))
+		return m, nil
+	}
+
+	empresas, err := duckCount(empresasPath)
+	if err != nil {
+		return nil, fmt.Errorf("validate: contagem empresas %s: %w", empresasPath, err)
+	}
+	empresasDistinct, err := duckDistinct(empresasPath, "cnpj_basico")
+	if err != nil {
+		return nil, fmt.Errorf("validate: distinct cnpj_basico %s: %w", empresasPath, err)
+	}
+	estabelecimentos, err := countEstabelecimentos(dir)
+	if err != nil {
+		return nil, err
+	}
+
+	m := map[string]int64{
+		"empresas":          empresas,
+		"empresas_distinct": empresasDistinct,
+		"estabelecimentos":  estabelecimentos,
+	}
+	sociosPath := filepath.Join(dir, "socios.parquet")
+	if _, err := os.Stat(sociosPath); err == nil {
+		if socios, err := duckCount(sociosPath); err == nil {
+			m["socios"] = socios
 		}
 	}
-	m := map[string]int64{}
-	matches, _ := filepath.Glob(filepath.Join(dir, "*.parquet"))
-	m["arquivos"] = int64(len(matches))
 	return m, nil
+}
+
+// countEstabelecimentos soma as linhas dos parquets particionados por uf.
+func countEstabelecimentos(dir string) (int64, error) {
+	estDir := filepath.Join(dir, "estabelecimentos")
+	if info, err := os.Stat(estDir); err != nil {
+		return 0, fmt.Errorf("validate: estabelecimentos ausente %s: %w", estDir, err)
+	} else if !info.IsDir() {
+		return 0, fmt.Errorf("validate: estabelecimentos não é diretório: %s", estDir)
+	}
+	hasParquet, err := hasParquetFiles(estDir)
+	if err != nil {
+		return 0, fmt.Errorf("validate: listar estabelecimentos %s: %w", estDir, err)
+	}
+	if !hasParquet {
+		return 0, fmt.Errorf("validate: nenhum parquet em %s", estDir)
+	}
+	pattern := filepath.Join(estDir, "**", "*.parquet")
+	count, err := duckQueryCount(fmt.Sprintf("SELECT count(*) FROM read_parquet('%s', hive_partitioning=true)", escapeSQL(pattern)))
+	if err != nil {
+		return 0, fmt.Errorf("validate: contagem estabelecimentos %s: %w", estDir, err)
+	}
+	if count == 0 {
+		return 0, fmt.Errorf("validate: contagem estabelecimentos zero em %s", estDir)
+	}
+	return count, nil
+}
+
+// hasParquetFiles informa se root contém ao menos um .parquet (recursivo).
+func hasParquetFiles(root string) (bool, error) {
+	found := false
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if strings.EqualFold(filepath.Ext(path), ".parquet") {
+			found = true
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found, err
 }
 
 func silverDir(dataDir, ref string) string { return filepath.Join(dataDir, "silver", "ref="+ref) }
@@ -131,27 +193,29 @@ func CanPromote(rep *Report, force bool) bool {
 }
 
 func duckCount(parquetPath string) (int64, error) {
-	out, err := exec.Command("duckdb", "-csv", "-noheader", "-c", fmt.Sprintf("SELECT count(*) FROM read_parquet('%s')", escapeSQL(parquetPath))).Output()
-	if err != nil {
-		return 0, err
-	}
-	s := strings.TrimSpace(string(out))
-	if idx := strings.Index(s, "\n"); idx >= 0 {
-		s = s[:idx]
-	}
-	return strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+	return duckQueryCount(fmt.Sprintf("SELECT count(*) FROM read_parquet('%s')", escapeSQL(parquetPath)))
 }
 
 func duckDistinct(parquetPath, col string) (int64, error) {
-	out, err := exec.Command("duckdb", "-csv", "-noheader", "-c", fmt.Sprintf("SELECT count(DISTINCT %s) FROM read_parquet('%s')", col, escapeSQL(parquetPath))).Output()
+	return duckQueryCount(fmt.Sprintf("SELECT count(DISTINCT %s) FROM read_parquet('%s')", col, escapeSQL(parquetPath)))
+}
+
+// duckQueryCount roda um SELECT de contagem. -bail é obrigatório: o DuckDB 1.2.2
+// sai com exit 0 em erro de SQL sem a flag.
+func duckQueryCount(sql string) (int64, error) {
+	out, err := exec.Command("duckdb", "-bail", "-csv", "-noheader", "-c", sql).Output()
 	if err != nil {
-		return 0, err
+		return 0, fmt.Errorf("duckdb: %w\nsql: %s", err, sql)
 	}
 	s := strings.TrimSpace(string(out))
 	if idx := strings.Index(s, "\n"); idx >= 0 {
 		s = s[:idx]
 	}
-	return strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+	count, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("duckdb: parse contagem %q: %w", s, err)
+	}
+	return count, nil
 }
 
 func escapeSQL(s string) string { return strings.ReplaceAll(s, "'", "''") }
